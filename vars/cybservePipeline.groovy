@@ -29,6 +29,9 @@ def call(Map cfg) {
     agent none
     options {
       timestamps()
+      // The code is checked out once, in the jnlp container, which has git. The default
+      // checkout would run in the "tools" container, which has no git at that point.
+      skipDefaultCheckout()
       disableConcurrentBuilds()
       buildDiscarder(logRotator(numToKeepStr: '30'))
       timeout(time: 60, unit: 'MINUTES')
@@ -43,6 +46,7 @@ def call(Map cfg) {
         stages {
           stage('Prepare') {
             steps {
+              container('jnlp') { checkout scm }
               container('aws') {
                 script { env.ACCOUNT = sh(returnStdout: true, script: 'aws sts get-caller-identity --query Account --output text').trim() }
               }
