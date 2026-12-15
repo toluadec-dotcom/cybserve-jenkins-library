@@ -32,7 +32,9 @@ def call(Map cfg) {
       // The code is checked out once, in the jnlp container, which has git. The default
       // checkout would run in the "tools" container, which has no git at that point.
       skipDefaultCheckout()
-      disableConcurrentBuilds()
+      // A newer build supersedes one still waiting for approval, so a pending release
+      // never blocks the next change from reaching dev.
+      disableConcurrentBuilds(abortPrevious: true)
       buildDiscarder(logRotator(numToKeepStr: '30'))
     }
     environment {
@@ -173,6 +175,20 @@ def call(Map cfg) {
           script { installCosign() }
           // Check the signature again at the point of release, on the exact digest.
           sh "DOCKER_CONFIG=\"\$WORKSPACE/.docker\" cosign verify --insecure-ignore-tlog=true --key '${cosignKey}' \"\$IMAGE@\$DIGEST\" > /dev/null && echo 'signature verified'"
+          // Tag the released digest "prod-<build>": ECR's clean-up keeps prod releases
+          // separately, so the image prod runs can't expire after more dev builds.
+          container('aws') {
+            sh '''
+              set -eu
+              REPO="${IMAGE#*/}"
+              MANIFEST=$(aws ecr batch-get-image --repository-name "$REPO" --image-ids imageDigest="$DIGEST" \
+                --accepted-media-types application/vnd.oci.image.manifest.v1+json application/vnd.oci.image.index.v1+json application/vnd.docker.distribution.manifest.v2+json \
+                --query 'images[0].imageManifest' --output text)
+              aws ecr put-image --repository-name "$REPO" --image-tag "prod-$BUILD_NUMBER" \
+                --image-manifest "$MANIFEST" --image-digest "$DIGEST" > /dev/null
+              echo "tagged $DIGEST as prod-$BUILD_NUMBER"
+            '''
+          }
           script { gitopsPromote(gitopsRepo, app, 'prod', env.IMAGE, env.DIGEST, env.GIT_SHA, env.IMAGE_TAG) }
           script { waitForVersion("http://${app}.lab-prod.svc.cluster.local:5000/api/live", env.GIT_SHA, 10) }
         }

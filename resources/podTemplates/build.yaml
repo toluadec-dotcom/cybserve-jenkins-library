@@ -5,6 +5,14 @@ apiVersion: v1
 kind: Pod
 spec:
   serviceAccountName: jenkins-agent
+  # Builds run only on the tainted build node group, never next to the apps.
+  nodeSelector:
+    workload: builds
+  tolerations:
+    - key: workload
+      operator: Equal
+      value: builds
+      effect: NoSchedule
   containers:
     - name: tools
       image: alpine:3.22
@@ -44,7 +52,8 @@ spec:
       resources: { requests: { cpu: 200m, memory: 128Mi }, limits: { memory: 512Mi } }
     # Rootless BuildKit: no Docker daemon, no privileged container. Rootless BuildKit
     # still needs seccomp and AppArmor unconfined to set up its user namespace, so this
-    # pod runs in the jenkins namespace, which is kept apart from the app namespaces.
+    # pod runs in the jenkins namespace (no Pod Security level) and on the build nodes,
+    # away from the nodes that run the apps.
     - name: buildkit
       image: moby/buildkit:v0.35.2-rootless
       command: ["sleep"]
