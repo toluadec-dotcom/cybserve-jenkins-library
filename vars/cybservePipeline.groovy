@@ -157,7 +157,7 @@ def call(Map cfg) {
       stage('Approve prod') {
         agent none
         steps {
-          timeout(time: 30, unit: 'MINUTES') {
+          timeout(time: 4, unit: 'HOURS') {  // waits without holding an agent pod
             input message: "Promote ${env.GIT_SHA} to prod? Digest ${env.DIGEST}", ok: 'Promote'
           }
         }
