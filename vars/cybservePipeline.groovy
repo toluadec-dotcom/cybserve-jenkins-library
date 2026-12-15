@@ -1,0 +1,172 @@
+// The one pipeline every service uses. A service's Jenkinsfile is a few lines of settings;
+// the stages, the security gates and the release rules live here and are reviewed once.
+//
+// Flow: secrets scan -> code, dependency and config scans -> tests -> build image ->
+//       image scan + SBOM -> sign -> deploy to dev (GitOps) -> k6 performance gate ->
+//       approval -> verify signature -> promote the same digest to prod (GitOps).
+//
+// Settings:
+//   app          service name; also the Kubernetes Service name and the GitOps folder (required)
+//   ecrRepo      ECR repository name, e.g. "lab02/app" (required)
+//   gitopsRepo   SSH URL of the GitOps repository (required)
+//   cosignKey    KMS key reference for signing, e.g. "awskms:///alias/lab02-cosign" (required)
+//   k6Script     k6 script in the service repo (default "perf/load.js")
+//   region       AWS region (default "eu-west-2")
+
+def call(Map cfg) {
+  ['app', 'ecrRepo', 'gitopsRepo', 'cosignKey'].each { k ->
+    if (!cfg[k]) { error "cybservePipeline: setting '${k}' is required" }
+  }
+  def app        = cfg.app
+  def ecrRepo    = cfg.ecrRepo
+  def gitopsRepo = cfg.gitopsRepo
+  def cosignKey  = cfg.cosignKey
+  def k6Script   = cfg.get('k6Script', 'perf/load.js')
+  def region     = cfg.get('region', 'eu-west-2')
+  def podYaml    = libraryResource('podTemplates/build.yaml')
+
+  pipeline {
+    agent none
+    options {
+      timestamps()
+      disableConcurrentBuilds()
+      buildDiscarder(logRotator(numToKeepStr: '30'))
+      timeout(time: 60, unit: 'MINUTES')
+    }
+    environment {
+      AWS_REGION         = "${region}"
+      AWS_DEFAULT_REGION = "${region}"
+    }
+    stages {
+      stage('Build, scan, deploy to dev') {
+        agent { kubernetes { yaml podYaml; defaultContainer 'tools' } }
+        stages {
+          stage('Prepare') {
+            steps {
+              container('aws') {
+                script { env.ACCOUNT = sh(returnStdout: true, script: 'aws sts get-caller-identity --query Account --output text').trim() }
+              }
+              script {
+                sh 'apk add --no-cache --quiet git openssh-client curl && git config --global --add safe.directory "*"'
+                env.GIT_SHA  = sh(returnStdout: true, script: 'git rev-parse --short=12 HEAD').trim()
+                env.REGISTRY = "${env.ACCOUNT}.dkr.ecr.${region}.amazonaws.com"
+                env.IMAGE    = "${env.REGISTRY}/${ecrRepo}"
+                currentBuild.displayName = "#${env.BUILD_NUMBER} ${env.GIT_SHA}"
+              }
+            }
+          }
+          stage('Secrets scan: gitleaks') {
+            steps {
+              container('gitleaks') {
+                sh 'git config --global --add safe.directory "*"; gitleaks git --redact --exit-code 1 --report-path gitleaks.json .'
+              }
+            }
+          }
+          stage('Code, dependency and config scans') {
+            parallel {
+              stage('SAST: Bandit') {
+                steps { container('python') { sh 'pip install --quiet --no-cache-dir bandit && bandit -r app -ll' } }
+              }
+              stage('SAST: Semgrep') {
+                steps { container('semgrep') { sh 'semgrep scan --config p/python --error --metrics off app' } }
+              }
+              stage('Dependencies: pip-audit') {
+                steps { container('python') { sh 'pip install --quiet --no-cache-dir pip-audit && pip-audit -r requirements.txt' } }
+              }
+              stage('Dockerfile: Trivy config') {
+                steps { container('trivy') { sh 'trivy config --exit-code 1 --severity HIGH,CRITICAL Dockerfile' } }
+              }
+            }
+          }
+          stage('Unit tests') {
+            steps {
+              container('python') {
+                sh '''
+                  pip install --quiet --no-cache-dir -r requirements.txt -r requirements-dev.txt
+                  python -m pytest -q --junitxml=test-results.xml --cov=app --cov-fail-under=80
+                '''
+              }
+            }
+            post { always { junit testResults: 'test-results.xml' } }
+          }
+          stage('Build and push image') {
+            steps {
+              script { ecrLogin() }
+              container('buildkit') {
+                sh '''
+                  export DOCKER_CONFIG="$WORKSPACE/.docker"
+                  buildctl-daemonless.sh build \
+                    --frontend dockerfile.v0 --local context=. --local dockerfile=. \
+                    --opt build-arg:APP_VERSION="$GIT_SHA" \
+                    --output type=image,name="$IMAGE:$GIT_SHA",push=true \
+                    --metadata-file build-metadata.json
+                '''
+              }
+              script {
+                env.DIGEST = readJSON(file: 'build-metadata.json')['containerimage.digest']
+                echo "Pushed ${env.IMAGE}@${env.DIGEST}"
+              }
+            }
+          }
+          stage('Image scan and SBOM: Trivy') {
+            steps {
+              container('trivy') {
+                sh '''
+                  export DOCKER_CONFIG="$WORKSPACE/.docker"
+                  trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed "$IMAGE@$DIGEST"
+                  trivy image --format cyclonedx --output sbom.cdx.json "$IMAGE@$DIGEST"
+                '''
+              }
+              archiveArtifacts artifacts: 'sbom.cdx.json, gitleaks.json', fingerprint: true
+            }
+          }
+          stage('Sign image: cosign + KMS') {
+            // Only an image that passed every gate above is signed, and only a signed
+            // digest is promoted. The private key never leaves KMS.
+            steps {
+              script { installCosign() }
+              sh "DOCKER_CONFIG=\"\$WORKSPACE/.docker\" cosign sign --yes --tlog-upload=false --key '${cosignKey}' \"\$IMAGE@\$DIGEST\""
+            }
+          }
+          stage('Deploy to dev') {
+            steps {
+              script { gitopsPromote(gitopsRepo, app, 'dev', env.IMAGE, env.DIGEST, env.GIT_SHA) }
+              script { waitForVersion("http://${app}.lab-dev.svc.cluster.local/api/live", env.GIT_SHA, 10) }
+            }
+          }
+          stage('Performance gate: k6') {
+            steps {
+              container('k6') {
+                sh "k6 run --summary-export k6-summary.json -e BASE_URL=http://${app}.lab-dev.svc.cluster.local ${k6Script}"
+              }
+              archiveArtifacts artifacts: 'k6-summary.json', fingerprint: true
+            }
+          }
+        }
+      }
+      stage('Approve prod') {
+        agent none
+        steps {
+          timeout(time: 30, unit: 'MINUTES') {
+            input message: "Promote ${env.GIT_SHA} to prod? Digest ${env.DIGEST}", ok: 'Promote'
+          }
+        }
+      }
+      stage('Deploy to prod') {
+        agent { kubernetes { yaml podYaml; defaultContainer 'tools' } }
+        steps {
+          sh 'apk add --no-cache --quiet git openssh-client curl && git config --global --add safe.directory "*"'
+          script { ecrLogin() }
+          script { installCosign() }
+          // Check the signature again at the point of release, on the exact digest.
+          sh "DOCKER_CONFIG=\"\$WORKSPACE/.docker\" cosign verify --insecure-ignore-tlog=true --key '${cosignKey}' \"\$IMAGE@\$DIGEST\" > /dev/null && echo 'signature verified'"
+          script { gitopsPromote(gitopsRepo, app, 'prod', env.IMAGE, env.DIGEST, env.GIT_SHA) }
+          script { waitForVersion("http://${app}.lab-prod.svc.cluster.local/api/live", env.GIT_SHA, 10) }
+        }
+      }
+    }
+    post {
+      success { echo "Released ${env.GIT_SHA} (${env.DIGEST}) to prod" }
+    }
+  }
+}

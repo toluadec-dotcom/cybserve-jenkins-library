@@ -1,0 +1,60 @@
+# Build agent pod. Each tool runs in its own pinned image; the Kubernetes plugin adds the
+# jnlp container. Credentials come from EKS Pod Identity on the jenkins-agent service
+# account (ECR push and KMS sign only), never from stored keys.
+apiVersion: v1
+kind: Pod
+spec:
+  serviceAccountName: jenkins-agent
+  containers:
+    - name: tools
+      image: alpine:3.22
+      command: ["sleep"]
+      args: ["infinity"]
+      resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { memory: 256Mi } }
+    - name: aws
+      image: public.ecr.aws/aws-cli/aws-cli:2.44.0
+      command: ["sleep"]
+      args: ["infinity"]
+      resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { memory: 256Mi } }
+    - name: python
+      image: python:3.13-slim
+      command: ["sleep"]
+      args: ["infinity"]
+      resources: { requests: { cpu: 200m, memory: 256Mi }, limits: { memory: 1Gi } }
+    - name: gitleaks
+      image: zricethezav/gitleaks:v8.30.1
+      command: ["sleep"]
+      args: ["infinity"]
+      resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { memory: 512Mi } }
+    - name: semgrep
+      image: semgrep/semgrep:1.189.0
+      command: ["sleep"]
+      args: ["infinity"]
+      resources: { requests: { cpu: 200m, memory: 512Mi }, limits: { memory: 2Gi } }
+    - name: trivy
+      image: aquasec/trivy:0.77.0
+      command: ["sleep"]
+      args: ["infinity"]
+      resources: { requests: { cpu: 100m, memory: 256Mi }, limits: { memory: 2Gi } }
+    - name: k6
+      image: grafana/k6:2.4.0
+      command: ["sleep"]
+      args: ["infinity"]
+      securityContext: { runAsUser: 1000, runAsGroup: 1000 }
+      resources: { requests: { cpu: 200m, memory: 128Mi }, limits: { memory: 512Mi } }
+    # Rootless BuildKit: no Docker daemon, no privileged container. Rootless BuildKit
+    # still needs seccomp and AppArmor unconfined to set up its user namespace, so this
+    # pod runs in the jenkins namespace, which is kept apart from the app namespaces.
+    - name: buildkit
+      image: moby/buildkit:v0.35.2-rootless
+      command: ["sleep"]
+      args: ["infinity"]
+      env:
+        - name: BUILDKITD_FLAGS
+          value: --oci-worker-no-process-sandbox
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile: { type: Unconfined }
+        appArmorProfile: { type: Unconfined }
+      resources: { requests: { cpu: 500m, memory: 512Mi }, limits: { memory: 2Gi } }
