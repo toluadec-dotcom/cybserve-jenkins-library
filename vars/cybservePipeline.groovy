@@ -86,7 +86,10 @@ def call(Map cfg) {
             steps {
               container('python') {
                 sh '''
-                  pip install --quiet --no-cache-dir -r requirements.txt -r requirements-dev.txt
+                  # Two installs: a hash-locked requirements.txt can't be mixed with an
+                  # unhashed file in one pip command.
+                  pip install --quiet --no-cache-dir -r requirements.txt
+                  pip install --quiet --no-cache-dir -r requirements-dev.txt
                   python -m pytest -q --junitxml=test-results.xml --cov=app --cov-fail-under=80
                 '''
               }
