@@ -3,7 +3,16 @@
 //
 // Flow: secrets scan -> code, dependency and config scans -> tests -> build image ->
 //       image scan + SBOM -> sign -> deploy to dev (GitOps) -> k6 performance gate ->
-//       approval -> verify signature -> promote the same digest to prod (GitOps).
+//       approval -> verify signature -> promote the same digest to prod (GitOps) ->
+//       tag the released digest prod-<build> in ECR.
+//
+// Builds of one job may run at the same time. Order is kept in two places:
+//   - Milestones (10 before dev, 20 before approval, 30 after approval). When a newer
+//     build passes one, older builds between the previous milestone and this one are
+//     stopped, so approving a newer release cancels older ones still waiting. A build
+//     that has passed approval is never stopped by a newer build.
+//   - gitopsPromote refuses to move an environment back to an older build, so two
+//     releases racing to the GitOps repository can't leave the older one running.
 //
 // Settings:
 //   app          service name; also the Kubernetes Service name and the GitOps folder (required)
@@ -32,9 +41,6 @@ def call(Map cfg) {
       // The code is checked out once, in the jnlp container, which has git. The default
       // checkout would run in the "tools" container, which has no git at that point.
       skipDefaultCheckout()
-      // A newer build supersedes one still waiting for approval, so a pending release
-      // never blocks the next change from reaching dev.
-      disableConcurrentBuilds(abortPrevious: true)
       buildDiscarder(logRotator(numToKeepStr: '30'))
     }
     environment {
@@ -144,6 +150,7 @@ def call(Map cfg) {
           }
           stage('Deploy to dev') {
             steps {
+              milestone(ordinal: 10, label: 'Deploy to dev')
               script { gitopsPromote(gitopsRepo, app, 'dev', env.IMAGE, env.DIGEST, env.GIT_SHA, env.IMAGE_TAG) }
               script { waitForVersion("http://${app}.lab-dev.svc.cluster.local:5000/api/live", env.GIT_SHA, 10) }
             }
@@ -151,9 +158,12 @@ def call(Map cfg) {
           stage('Performance gate: k6') {
             steps {
               container('k6') {
-                sh "k6 run --summary-export k6-summary.json -e BASE_URL=http://${app}.lab-dev.svc.cluster.local:5000 ${k6Script}"
+                sh "k6 run --summary-export k6-summary.json -e BASE_URL=http://${app}.lab-dev.svc.cluster.local:5000 -e EXPECTED_VERSION=${env.GIT_SHA} ${k6Script}"
               }
               archiveArtifacts artifacts: 'k6-summary.json', fingerprint: true
+              // If a newer build reached dev during the load test, the results above are
+              // mixed and this build stops here.
+              script { waitForVersion("http://${app}.lab-dev.svc.cluster.local:5000/api/live", env.GIT_SHA, 1) }
             }
           }
         }
@@ -161,9 +171,13 @@ def call(Map cfg) {
       stage('Approve prod') {
         agent none
         steps {
+          milestone(ordinal: 20, label: 'Waiting for approval')
           timeout(time: 4, unit: 'HOURS') {  // waits without holding an agent pod
             input message: "Promote ${env.GIT_SHA} to prod? Digest ${env.DIGEST}", ok: 'Promote'
           }
+          // Approving this build stops older builds still waiting here, and an older
+          // build approved after this one stops at this line.
+          milestone(ordinal: 30, label: 'Approved')
         }
       }
       stage('Deploy to prod') {
@@ -175,22 +189,31 @@ def call(Map cfg) {
           script { installCosign() }
           // Check the signature again at the point of release, on the exact digest.
           sh "DOCKER_CONFIG=\"\$WORKSPACE/.docker\" cosign verify --insecure-ignore-tlog=true --key '${cosignKey}' \"\$IMAGE@\$DIGEST\" > /dev/null && echo 'signature verified'"
-          // Tag the released digest "prod-<build>": ECR's clean-up keeps prod releases
-          // separately, so the image prod runs can't expire after more dev builds.
-          container('aws') {
-            sh '''
-              set -eu
-              REPO="${IMAGE#*/}"
-              MANIFEST=$(aws ecr batch-get-image --repository-name "$REPO" --image-ids imageDigest="$DIGEST" \
-                --accepted-media-types application/vnd.oci.image.manifest.v1+json application/vnd.oci.image.index.v1+json application/vnd.docker.distribution.manifest.v2+json \
-                --query 'images[0].imageManifest' --output text)
-              aws ecr put-image --repository-name "$REPO" --image-tag "prod-$BUILD_NUMBER" \
-                --image-manifest "$MANIFEST" --image-digest "$DIGEST" > /dev/null
-              echo "tagged $DIGEST as prod-$BUILD_NUMBER"
-            '''
-          }
           script { gitopsPromote(gitopsRepo, app, 'prod', env.IMAGE, env.DIGEST, env.GIT_SHA, env.IMAGE_TAG) }
           script { waitForVersion("http://${app}.lab-prod.svc.cluster.local:5000/api/live", env.GIT_SHA, 10) }
+          // Tag the digest prod is now serving "prod-<build>". ECR's clean-up keeps prod
+          // releases apart from builds, so it can't remove what prod runs. Safe to re-run:
+          // if the tag is already on this digest, nothing changes. Prod is already
+          // released at this point, so a failure here marks the build unstable, not failed.
+          catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE', message: 'Released, but the prod-<build> tag was not added') {
+            container('aws') {
+              sh '''
+                set -eu
+                REPO="${IMAGE#*/}"
+                TAG="prod-$BUILD_NUMBER"
+                ON=$(aws ecr describe-images --repository-name "$REPO" --image-ids imageTag="$TAG" \
+                  --query 'imageDetails[0].imageDigest' --output text 2>/dev/null || true)
+                if [ "$ON" = "$DIGEST" ]; then echo "$TAG is already on $DIGEST"; exit 0; fi
+                if [ -n "$ON" ]; then echo "$TAG is already on another image ($ON)"; exit 1; fi
+                MANIFEST=$(aws ecr batch-get-image --repository-name "$REPO" --image-ids imageDigest="$DIGEST" \
+                  --accepted-media-types application/vnd.oci.image.manifest.v1+json application/vnd.oci.image.index.v1+json application/vnd.docker.distribution.manifest.v2+json \
+                  --query 'images[0].imageManifest' --output text)
+                aws ecr put-image --repository-name "$REPO" --image-tag "$TAG" \
+                  --image-manifest "$MANIFEST" --image-digest "$DIGEST" > /dev/null
+                echo "tagged $DIGEST as $TAG"
+              '''
+            }
+          }
         }
       }
     }
