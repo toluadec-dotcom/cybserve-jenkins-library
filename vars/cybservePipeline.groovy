@@ -34,7 +34,6 @@ def call(Map cfg) {
       skipDefaultCheckout()
       disableConcurrentBuilds()
       buildDiscarder(logRotator(numToKeepStr: '30'))
-      timeout(time: 60, unit: 'MINUTES')
     }
     environment {
       AWS_REGION         = "${region}"
@@ -43,6 +42,9 @@ def call(Map cfg) {
     stages {
       stage('Build, scan, deploy to dev') {
         agent { kubernetes { yaml podYaml; defaultContainer 'tools' } }
+        // Time limits sit on the stages that hold a build pod, not on the whole run, so
+        // the approval below can wait for hours without tying anything up.
+        options { timeout(time: 60, unit: 'MINUTES') }
         stages {
           stage('Prepare') {
             steps {
@@ -164,6 +166,7 @@ def call(Map cfg) {
       }
       stage('Deploy to prod') {
         agent { kubernetes { yaml podYaml; defaultContainer 'tools' } }
+        options { timeout(time: 30, unit: 'MINUTES') }
         steps {
           sh 'apk add --no-cache --quiet git openssh-client curl && git config --global --add safe.directory "*"'
           script { ecrLogin() }
