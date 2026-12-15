@@ -55,6 +55,9 @@ def call(Map cfg) {
                 env.GIT_SHA  = sh(returnStdout: true, script: 'git rev-parse --short=12 HEAD').trim()
                 env.REGISTRY = "${env.ACCOUNT}.dkr.ecr.${region}.amazonaws.com"
                 env.IMAGE    = "${env.REGISTRY}/${ecrRepo}"
+                // ECR tags are immutable: one tag per build, so a re-run of the same
+                // commit can still push. The digest is what gets deployed.
+                env.IMAGE_TAG = "build-${env.BUILD_NUMBER}-${env.GIT_SHA}"
                 currentBuild.displayName = "#${env.BUILD_NUMBER} ${env.GIT_SHA}"
               }
             }
@@ -69,13 +72,13 @@ def call(Map cfg) {
           stage('Code, dependency and config scans') {
             parallel {
               stage('SAST: Bandit') {
-                steps { container('python') { sh 'pip install --quiet --no-cache-dir bandit && bandit -r app -ll' } }
+                steps { container('python') { sh 'pip install --quiet --no-cache-dir bandit==1.9.4 && bandit -r app -ll' } }
               }
               stage('SAST: Semgrep') {
                 steps { container('semgrep') { sh 'semgrep scan --config p/python --error --metrics off app' } }
               }
               stage('Dependencies: pip-audit') {
-                steps { container('python') { sh 'pip install --quiet --no-cache-dir pip-audit && pip-audit -r requirements.txt' } }
+                steps { container('python') { sh 'pip install --quiet --no-cache-dir pip-audit==2.10.1 && pip-audit -r requirements.txt' } }
               }
               stage('Dockerfile: Trivy config') {
                 steps { container('trivy') { sh 'trivy config --exit-code 1 --severity HIGH,CRITICAL Dockerfile' } }
@@ -105,7 +108,7 @@ def call(Map cfg) {
                   buildctl-daemonless.sh build \
                     --frontend dockerfile.v0 --local context=. --local dockerfile=. \
                     --opt build-arg:APP_VERSION="$GIT_SHA" \
-                    --output type=image,name="$IMAGE:$GIT_SHA",push=true \
+                    --output type=image,name="$IMAGE:$IMAGE_TAG",push=true \
                     --metadata-file build-metadata.json
                 '''
               }
@@ -137,14 +140,14 @@ def call(Map cfg) {
           }
           stage('Deploy to dev') {
             steps {
-              script { gitopsPromote(gitopsRepo, app, 'dev', env.IMAGE, env.DIGEST, env.GIT_SHA) }
-              script { waitForVersion("http://${app}.lab-dev.svc.cluster.local/api/live", env.GIT_SHA, 10) }
+              script { gitopsPromote(gitopsRepo, app, 'dev', env.IMAGE, env.DIGEST, env.GIT_SHA, env.IMAGE_TAG) }
+              script { waitForVersion("http://${app}.lab-dev.svc.cluster.local:5000/api/live", env.GIT_SHA, 10) }
             }
           }
           stage('Performance gate: k6') {
             steps {
               container('k6') {
-                sh "k6 run --summary-export k6-summary.json -e BASE_URL=http://${app}.lab-dev.svc.cluster.local ${k6Script}"
+                sh "k6 run --summary-export k6-summary.json -e BASE_URL=http://${app}.lab-dev.svc.cluster.local:5000 ${k6Script}"
               }
               archiveArtifacts artifacts: 'k6-summary.json', fingerprint: true
             }
@@ -167,8 +170,8 @@ def call(Map cfg) {
           script { installCosign() }
           // Check the signature again at the point of release, on the exact digest.
           sh "DOCKER_CONFIG=\"\$WORKSPACE/.docker\" cosign verify --insecure-ignore-tlog=true --key '${cosignKey}' \"\$IMAGE@\$DIGEST\" > /dev/null && echo 'signature verified'"
-          script { gitopsPromote(gitopsRepo, app, 'prod', env.IMAGE, env.DIGEST, env.GIT_SHA) }
-          script { waitForVersion("http://${app}.lab-prod.svc.cluster.local/api/live", env.GIT_SHA, 10) }
+          script { gitopsPromote(gitopsRepo, app, 'prod', env.IMAGE, env.DIGEST, env.GIT_SHA, env.IMAGE_TAG) }
+          script { waitForVersion("http://${app}.lab-prod.svc.cluster.local:5000/api/live", env.GIT_SHA, 10) }
         }
       }
     }

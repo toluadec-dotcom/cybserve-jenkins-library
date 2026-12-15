@@ -2,7 +2,7 @@
 // Argo CD sees the commit and rolls the environment. The pipeline owns image.yaml only;
 // people own values.yaml. Deploying by digest means the exact bytes that were scanned
 // and signed are the ones that run.
-def call(String repo, String app, String envName, String image, String digest, String sha) {
+def call(String repo, String app, String envName, String image, String digest, String sha, String tag) {
   writeFile file: '.known_hosts', text: libraryResource('github_known_hosts')
   withCredentials([sshUserPrivateKey(credentialsId: 'gitops-deploy-key', keyFileVariable: 'DEPLOY_KEY')]) {
     sh """
@@ -17,7 +17,7 @@ def call(String repo, String app, String envName, String image, String digest, S
 # Written by Jenkins build ${env.BUILD_NUMBER}. Do not edit by hand.
 image:
   repository: ${image}
-  tag: "${sha}"
+  tag: "${tag}"
   digest: "${digest}"
 YAML
       git add envs/${envName}/image.yaml
